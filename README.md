@@ -4,7 +4,7 @@ A drop-in `winmm.dll` that gives old games modern controller support. It answers
 
 Everything else in `winmm.dll` (audio, MIDI, MCI, timers, `mmio`) is forwarded straight to the real system DLL, so the game behaves exactly as before.
 
-Tested in Resident Evil 1 and 2 (Steam/GOG) and Final Fantasi VII (2013).
+Tested in Resident Evil 1 and 2 (Steam/GOG) and Final Fantasy VII (2013).
 
 ## Features
 

@@ -5,8 +5,12 @@
 // Every other winmm export (waveOut, mmio, mci, timeGetTime, ...) is a linker
 // forwarder to the real C:\Windows\System32\winmm.dll, so no code runs for them.
 //
-// Build (MSVC): compile this file together with winmm.def, link SDL3.lib.
-// Do NOT link winmm.lib.
+// SDL runs on one worker thread (sdlpad.h/.cpp). The hooks never call SDL: they read a raw
+// snapshot, apply the ini mapping, and return. Config and the worker start lazily on the
+// first joy* call from the game, not from DllMain.
+//
+// Build (MSVC): compile this file and sdlpad.cpp together with winmm.def, link SDL3.lib.
+// Do NOT link winmm.lib (sdlpad.cpp uses kernel32 only).
 
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -15,6 +19,15 @@
 #include <mmsystem.h>
 
 #include <SDL3/SDL.h>
+
+#include "sdlpad.h"
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#define CALLER_ADDRESS() _ReturnAddress()
+#else
+#define CALLER_ADDRESS() __builtin_return_address(0)
+#endif
 
 #include <algorithm>
 #include <cmath>
@@ -126,6 +139,7 @@ struct Config {
 } g_cfg;
 
 static std::string g_dir;   // folder containing this dll
+static HMODULE g_self = nullptr;
 
 static Src ParseSrc(const char* s, bool axisCtx)
 {
@@ -148,15 +162,19 @@ static Src ParseSrc(const char* s, bool axisCtx)
 }
 
 static FILE* g_logf = nullptr;
+static SRWLOCK g_logLock = SRWLOCK_INIT;   // Log is called from the worker and from game threads
 static void Log(const char* fmt, ...)
 {
     if (!g_logf) return;
+    AcquireSRWLockExclusive(&g_logLock);
     va_list ap; va_start(ap, fmt);
     vfprintf(g_logf, fmt, ap);
     va_end(ap);
     fputc('\n', g_logf);
     fflush(g_logf);
+    ReleaseSRWLockExclusive(&g_logLock);
 }
+static void LogLine(const char* line) { Log("%s", line); }   // sink for sdlpad
 
 // Logs only the first time a given call site is reached.
 #define LOG_ONCE(...) do { static bool _once = false; if (!_once) { _once = true; Log(__VA_ARGS__); } } while (0)
@@ -239,251 +257,174 @@ static void LoadConfig()
     }
 }
 
-static void EnsureConfig()
+static void EnsureStarted()
 {
-    static bool done = false;
-    if (done) return;
-    done = true;
-    LoadConfig();
+    static volatile LONG state = 0;   // 0 = not started, 1 = starting, 2 = running
+    if (state == 2) return;
+    if (InterlockedCompareExchange(&state, 1, 0) == 0) {
+        LoadConfig();
+        SdlPadSettings st;
+        st.padIndex = g_cfg.padIndex;
+        st.dir = g_dir.c_str();
+        st.log = LogLine;
+        SdlPad_Start(st);
+        InterlockedExchange(&state, 2);
+    } else {
+        while (state != 2) Sleep(1);
+    }
+}
+
+// SDL (or system DLLs) may call joy* themselves. Those calls must reach the real winmm
+// untouched. Anything else is treated as the game, including engine DLLs.
+static bool IsInfraCaller(void* addr)
+{
+    HMODULE m = nullptr;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            (LPCSTR)addr, &m) || !m)
+        return false;
+    if (m == g_self) return true;
+    if (m == GetModuleHandleA("SDL3.dll")) return true;
+    static const std::string winDir = [] {
+        char d[MAX_PATH];
+        UINT n = GetWindowsDirectoryA(d, MAX_PATH);
+        std::string s(d, n);
+        if (!s.empty() && s.back() != '\\') s += '\\';
+        return s;
+    }();
+    char path[MAX_PATH];
+    DWORD n = GetModuleFileNameA(m, path, MAX_PATH);
+    return n && _strnicmp(path, winDir.c_str(), winDir.size()) == 0;
 }
 
 // ----------------------------------------------------------------------------
-// SDL3 pad
+// SDL3 pad (state comes from the worker thread)
 // ----------------------------------------------------------------------------
 
 struct Snap {
     float ax[6];
     bool btn[32];
-    DWORD pov;      // hundredths of a degree, 0xFFFF = centered (JOY_POVCENTERED)
+    DWORD pov;      // hundredths of a degree, JOY_POVCENTERED = centered
 };
 
-// Thread currently inside SDL initialisation. SDL (or something it loads) may call
-// winmm joy* itself; those calls must go to the real winmm instead of re-entering us.
-static volatile DWORD g_initTid = 0;
-static bool InInit() { return g_initTid != 0 && g_initTid == GetCurrentThreadId(); }
+// ----------------------------------------------------------------------------
+// Raw snapshot (from the sdlpad worker) -> mapped Snap (ini mapping)
+// ----------------------------------------------------------------------------
 
-struct Pad {
-    CRITICAL_SECTION cs;
-    bool csInit = false;
-    bool sdlOk = false;
-    SDL_Gamepad* gp = nullptr;
-    DWORD lastScan = 0;
-    int lastCount = -1;
-    int lastJoyCount = -1;
+static float StickF(int16_t v, float dz)
+{
+    float f = v < 0 ? v / 32768.0f : v / 32767.0f;
+    float a = fabsf(f);
+    if (a <= dz) return 0.0f;
+    float r = (a - dz) / (1.0f - dz);
+    return f < 0 ? -r : r;
+}
+static float TrigF(int16_t v)
+{
+    float f = v / 32767.0f;
+    return f < 0 ? 0 : (f > 1 ? 1 : f);
+}
 
-    void lock() {
-        if (!csInit) { InitializeCriticalSection(&cs); csInit = true; }
-        EnterCriticalSection(&cs);
+static bool PadButton(const PadRaw& p, Src s)
+{
+    int b = -1;
+    switch (s) {
+    case B_A: b = SDL_GAMEPAD_BUTTON_SOUTH; break;
+    case B_B: b = SDL_GAMEPAD_BUTTON_EAST; break;
+    case B_X: b = SDL_GAMEPAD_BUTTON_WEST; break;
+    case B_Y: b = SDL_GAMEPAD_BUTTON_NORTH; break;
+    case B_BACK: b = SDL_GAMEPAD_BUTTON_BACK; break;
+    case B_START: b = SDL_GAMEPAD_BUTTON_START; break;
+    case B_GUIDE: b = SDL_GAMEPAD_BUTTON_GUIDE; break;
+    case B_LSTICK: b = SDL_GAMEPAD_BUTTON_LEFT_STICK; break;
+    case B_RSTICK: b = SDL_GAMEPAD_BUTTON_RIGHT_STICK; break;
+    case B_LSHOULDER: b = SDL_GAMEPAD_BUTTON_LEFT_SHOULDER; break;
+    case B_RSHOULDER: b = SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER; break;
+    case B_DUP: b = SDL_GAMEPAD_BUTTON_DPAD_UP; break;
+    case B_DDOWN: b = SDL_GAMEPAD_BUTTON_DPAD_DOWN; break;
+    case B_DLEFT: b = SDL_GAMEPAD_BUTTON_DPAD_LEFT; break;
+    case B_DRIGHT: b = SDL_GAMEPAD_BUTTON_DPAD_RIGHT; break;
+    case B_MISC1: b = SDL_GAMEPAD_BUTTON_MISC1; break;
+    case B_TOUCHPAD: b = SDL_GAMEPAD_BUTTON_TOUCHPAD; break;
+    case B_LTRIGGER: return TrigF(p.ax[SDL_GAMEPAD_AXIS_LEFT_TRIGGER]) * 100.0f >= g_cfg.triggerThreshold;
+    case B_RTRIGGER: return TrigF(p.ax[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER]) * 100.0f >= g_cfg.triggerThreshold;
+    default: return false;
     }
-    void unlock() { LeaveCriticalSection(&cs); }
+    return b >= 0 && b < 32 && ((p.btn >> b) & 1u) != 0;
+}
 
-    // call with lock held
-    void ensureInit() {
-        if (sdlOk) return;
-        EnsureConfig();
-        g_initTid = GetCurrentThreadId();
-        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-        if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-            Log("SDL_Init failed: %s", SDL_GetError());
-            g_initTid = 0;
-            return;
-        }
-        // We poll state ourselves; don't let events pile up in the queue.
-        SDL_SetGamepadEventsEnabled(false);
-        SDL_SetJoystickEventsEnabled(false);
-        sdlOk = true;
-        {
-            int v = SDL_GetVersion();
-            Log("SDL_Init ok (SDL %d.%d.%d)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
-        }
-        {
-            // Optional extra mappings, e.g. from https://github.com/mdqinc/SDL_GameControllerDB
-            std::string db = g_dir + "gamecontrollerdb.txt";
-            if (GetFileAttributesA(db.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                int n = SDL_AddGamepadMappingsFromFile(db.c_str());
-                if (n >= 0) Log("gamecontrollerdb.txt: %d mapping(s) loaded", n);
-                else Log("gamecontrollerdb.txt: load failed: %s", SDL_GetError());
-            } else {
-                Log("gamecontrollerdb.txt not found next to the dll (optional)");
-            }
-        }
-        scan(true);
-        // Device detection can complete asynchronously; give it a moment on first init.
-        for (int i = 0; i < 15 && !gp; i++) { Sleep(20); scan(true); }
-        g_initTid = 0;
+// While a d-pad direction is held, it overrides the chosen stick's axis with full deflection.
+static float DpadOverride(const PadRaw& p, Src s, float v)
+{
+    int st = g_cfg.dpadStick;
+    if (!st) return v;
+    bool left = (st == 1);
+    bool isX = left ? (s == A_LX) : (s == A_RX);
+    bool isY = left ? (s == A_LY) : (s == A_RY);
+    if (isX) {
+        bool l = PadButton(p, B_DLEFT), r = PadButton(p, B_DRIGHT);
+        if (l != r) return l ? -1.0f : 1.0f;
+    } else if (isY) {
+        bool u = PadButton(p, B_DUP), d = PadButton(p, B_DDOWN);
+        if (u != d) return u ? -1.0f : 1.0f;
     }
+    return v;
+}
 
-    void scan(bool force) {
-        DWORD now = GetTickCount();
-        if (!force && now - lastScan < 1000) return;
-        lastScan = now;
-        SDL_UpdateGamepads();
-        {
-            // Diagnostics: list every joystick SDL sees, including ones with no gamepad mapping.
-            int jn = 0;
-            SDL_JoystickID* jids = SDL_GetJoysticks(&jn);
-            if (!jids) jn = 0;
-            if (jn != lastJoyCount) {
-                lastJoyCount = jn;
-                Log("SDL sees %d joystick(s)", jn);
-                for (int k = 0; k < jn; k++) {
-                    const char* nm = SDL_GetJoystickNameForID(jids[k]);
-                    char guid[40] = "";
-                    SDL_GUIDToString(SDL_GetJoystickGUIDForID(jids[k]), guid, sizeof guid);
-                    bool isGp = SDL_IsGamepad(jids[k]);
-                    Log("  joy[%d] '%s' VID=%04X PID=%04X GUID=%s isGamepad=%d", k, nm ? nm : "?",
-                        SDL_GetJoystickVendorForID(jids[k]), SDL_GetJoystickProductForID(jids[k]),
-                        guid, isGp ? 1 : 0);
-                    if (!isGp) Log("    no mapping for this GUID -- add a line for it to gamecontrollerdb.txt");
-                }
-            }
-            SDL_free(jids);
-        }
-        if (gp && !SDL_GamepadConnected(gp)) {
-            Log("Gamepad lost");
-            SDL_CloseGamepad(gp);
-            gp = nullptr;
-        }
-        if (!gp) {
-            int n = 0;
-            SDL_JoystickID* ids = SDL_GetGamepads(&n);
-            if (!ids) n = 0;
-            if (n != lastCount) {
-                lastCount = n;
-                Log("SDL sees %d gamepad(s)", n);
-                for (int k = 0; k < n; k++) Log("  [%d] %s", k, SDL_GetGamepadNameForID(ids[k]));
-            }
-            if (ids && n > 0) {
-                int idx = g_cfg.padIndex < n ? g_cfg.padIndex : 0;
-                gp = SDL_OpenGamepad(ids[idx]);
-                if (gp) Log("Opened gamepad: %s", SDL_GetGamepadName(gp));
-                else Log("SDL_OpenGamepad failed: %s", SDL_GetError());
-            }
-            SDL_free(ids);
-        }
+static float AxisRaw(const PadRaw& p, Src s)
+{
+    float dz = g_cfg.stickDeadzone / 100.0f;
+    switch (s) {
+    case A_LX: return StickF(p.ax[SDL_GAMEPAD_AXIS_LEFTX], dz);
+    case A_LY: return StickF(p.ax[SDL_GAMEPAD_AXIS_LEFTY], dz);
+    case A_RX: return StickF(p.ax[SDL_GAMEPAD_AXIS_RIGHTX], dz);
+    case A_RY: return StickF(p.ax[SDL_GAMEPAD_AXIS_RIGHTY], dz);
+    case A_LT: return -1.0f + 2.0f * TrigF(p.ax[SDL_GAMEPAD_AXIS_LEFT_TRIGGER]);
+    case A_RT: return -1.0f + 2.0f * TrigF(p.ax[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER]);
+    case A_TRIGGERS:
+        return TrigF(p.ax[SDL_GAMEPAD_AXIS_RIGHT_TRIGGER]) - TrigF(p.ax[SDL_GAMEPAD_AXIS_LEFT_TRIGGER]);
+    default: return 0.0f;
     }
+}
 
-    bool present() {
-        lock();
-        ensureInit();
-        if (sdlOk) scan(false);
-        bool r = gp != nullptr;
-        unlock();
-        return r;
+// Returns true if a gamepad is connected. 's' is always filled (neutral if not).
+static bool MapSnap(const PadRaw& p, Snap& s)
+{
+    memset(&s, 0, sizeof s);
+    s.pov = JOY_POVCENTERED;
+    if (!p.connected) return false;
+    for (int i = 0; i < 6; i++) {
+        float f = DpadOverride(p, g_cfg.axis[i], AxisRaw(p, g_cfg.axis[i]));
+        if (g_cfg.invert[i]) f = -f;
+        s.ax[i] = f;
     }
+    for (int i = 0; i < g_cfg.buttonCount; i++)
+        s.btn[i] = PadButton(p, g_cfg.button[i]);
+    if (g_cfg.dpadAsPov) {
+        bool u = PadButton(p, B_DUP), d = PadButton(p, B_DDOWN), l = PadButton(p, B_DLEFT), r = PadButton(p, B_DRIGHT);
+        if (u && d) u = d = false;
+        if (l && r) l = r = false;
+        if (u && r) s.pov = 4500;
+        else if (r && d) s.pov = 13500;
+        else if (d && l) s.pov = 22500;
+        else if (l && u) s.pov = 31500;
+        else if (u) s.pov = 0;
+        else if (r) s.pov = 9000;
+        else if (d) s.pov = 18000;
+        else if (l) s.pov = 27000;
+    }
+    return true;
+}
 
-    static float stick(Sint16 v, float dz) {
-        float f = v < 0 ? v / 32768.0f : v / 32767.0f;
-        float a = fabsf(f);
-        if (a <= dz) return 0.0f;
-        float r = (a - dz) / (1.0f - dz);
-        return f < 0 ? -r : r;
-    }
-    static float trig(Sint16 v) {
-        float f = v / 32767.0f;
-        return f < 0 ? 0 : (f > 1 ? 1 : f);
-    }
-
-    bool button(Src s) {
-        switch (s) {
-        case B_A: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_SOUTH);
-        case B_B: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_EAST);
-        case B_X: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_WEST);
-        case B_Y: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_NORTH);
-        case B_BACK: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_BACK);
-        case B_START: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_START);
-        case B_GUIDE: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_GUIDE);
-        case B_LSTICK: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_STICK);
-        case B_RSTICK: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_STICK);
-        case B_LSHOULDER: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER);
-        case B_RSHOULDER: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER);
-        case B_DUP: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_UP);
-        case B_DDOWN: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_DOWN);
-        case B_DLEFT: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_LEFT);
-        case B_DRIGHT: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_DPAD_RIGHT);
-        case B_MISC1: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_MISC1);
-        case B_TOUCHPAD: return SDL_GetGamepadButton(gp, SDL_GAMEPAD_BUTTON_TOUCHPAD);
-        case B_LTRIGGER: return trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER)) * 100.0f >= g_cfg.triggerThreshold;
-        case B_RTRIGGER: return trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER)) * 100.0f >= g_cfg.triggerThreshold;
-        default: return false;
-        }
-    }
-
-    // While a d-pad direction is held, it overrides the chosen stick's axis with full deflection.
-    float dpadOverride(Src s, float v) {
-        int st = g_cfg.dpadStick;
-        if (!st) return v;
-        bool left = (st == 1);
-        bool isX = left ? (s == A_LX) : (s == A_RX);
-        bool isY = left ? (s == A_LY) : (s == A_RY);
-        if (isX) {
-            bool l = button(B_DLEFT), r = button(B_DRIGHT);
-            if (l != r) return l ? -1.0f : 1.0f;
-        } else if (isY) {
-            bool u = button(B_DUP), d = button(B_DDOWN);
-            if (u != d) return u ? -1.0f : 1.0f;
-        }
-        return v;
-    }
-
-    float axisRaw(Src s) {
-        float dz = g_cfg.stickDeadzone / 100.0f;
-        switch (s) {
-        case A_LX: return stick(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTX), dz);
-        case A_LY: return stick(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFTY), dz);
-        case A_RX: return stick(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTX), dz);
-        case A_RY: return stick(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHTY), dz);
-        case A_LT: return -1.0f + 2.0f * trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
-        case A_RT: return -1.0f + 2.0f * trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER));
-        case A_TRIGGERS:
-            return trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER))
-                 - trig(SDL_GetGamepadAxis(gp, SDL_GAMEPAD_AXIS_LEFT_TRIGGER));
-        default: return 0.0f;
-        }
-    }
-
-    float axis(Src s) { return dpadOverride(s, axisRaw(s)); }
-
-    // Returns true if a gamepad is currently connected. 's' is always filled (neutral if not).
-    bool sample(Snap& s) {
-        memset(&s, 0, sizeof s);
-        s.pov = JOY_POVCENTERED;
-        lock();
-        ensureInit();
-        if (sdlOk) {
-            scan(false);
-            SDL_UpdateGamepads();
-        }
-        bool have = gp != nullptr;
-        if (have) {
-            for (int i = 0; i < 6; i++) {
-                float f = axis(g_cfg.axis[i]);
-                if (g_cfg.invert[i]) f = -f;
-                s.ax[i] = f;
-            }
-            for (int i = 0; i < g_cfg.buttonCount; i++)
-                s.btn[i] = button(g_cfg.button[i]);
-            if (g_cfg.dpadAsPov) {
-                bool u = button(B_DUP), d = button(B_DDOWN), l = button(B_DLEFT), r = button(B_DRIGHT);
-                if (u && d) u = d = false;
-                if (l && r) l = r = false;
-                if (u && r) s.pov = 4500;
-                else if (r && d) s.pov = 13500;
-                else if (d && l) s.pov = 22500;
-                else if (l && u) s.pov = 31500;
-                else if (u) s.pov = 0;
-                else if (r) s.pov = 9000;
-                else if (d) s.pov = 18000;
-                else if (l) s.pov = 27000;
-            }
-        }
-        unlock();
-        return have;
-    }
-} g_pad;
+// Latest mapped state. Returns true if a gamepad is connected. With AlwaysPresent=0 the
+// very first call waits (bounded) for the worker's first device scan.
+static bool Sample(Snap& s)
+{
+    if (!g_cfg.alwaysPresent) SdlPad_WaitReady(500);
+    return MapSnap(SdlPad_Get(), s);
+}
 
 // ----------------------------------------------------------------------------
-// Real winmm.dll (for non-virtual joystick IDs and re-entrant calls)
+// Real winmm.dll (for non-virtual joystick IDs and infrastructure callers)
 // ----------------------------------------------------------------------------
 
 typedef UINT(WINAPI* PFN_joyGetNumDevs)();
@@ -520,12 +461,14 @@ static void SetStr(wchar_t* d, size_t n, const char* s) {
     MultiByteToWideChar(CP_ACP, 0, s, -1, d, (int)n); d[n - 1] = 0;
 }
 
-static bool IsVirtualId(UINT_PTR id) { EnsureConfig(); return id == (UINT_PTR)g_cfg.joyId; }
+static bool IsVirtualId(UINT_PTR id) { return id == (UINT_PTR)g_cfg.joyId; }
 
 // Should the virtual pad answer at all right now?
 static bool VirtualAvailable()
 {
-    return g_cfg.alwaysPresent || g_pad.present();
+    if (g_cfg.alwaysPresent) return true;
+    SdlPad_WaitReady(500);
+    return SdlPad_Get().connected;
 }
 
 static DWORD AxisToWinmm(float f)
@@ -567,24 +510,31 @@ static void FillCaps(C* out, UINT cb)
 
 extern "C" UINT WINAPI joyGetNumDevs(void)
 {
-    EnsureConfig();
-    UINT n = 16;
-    if (!g_cfg.hideRealPads || InInit()) {
+    void* caller = CALLER_ADDRESS();
+    if (IsInfraCaller(caller)) {
         auto fn = RealFn<PFN_joyGetNumDevs>("joyGetNumDevs");
-        if (fn) n = fn();
-        if (InInit()) return n;
-    } else {
-        n = (UINT)g_cfg.joyId + 1;
+        return fn ? fn() : 0;
     }
-    if (n < (UINT)g_cfg.joyId + 1) n = (UINT)g_cfg.joyId + 1;
+    EnsureStarted();
+    UINT n = (UINT)g_cfg.joyId + 1;
+    if (!g_cfg.hideRealPads) {
+        auto fn = RealFn<PFN_joyGetNumDevs>("joyGetNumDevs");
+        n = fn ? fn() : 16;
+        if (n < (UINT)g_cfg.joyId + 1) n = (UINT)g_cfg.joyId + 1;
+    }
     return n;
 }
 
 extern "C" MMRESULT WINAPI joyGetDevCapsA(UINT_PTR id, LPJOYCAPSA caps, UINT cb)
 {
-    EnsureConfig();
+    void* caller = CALLER_ADDRESS();
+    if (IsInfraCaller(caller)) {
+        auto fn = RealFn<PFN_joyGetDevCapsA>("joyGetDevCapsA");
+        return fn ? fn(id, caps, cb) : MMSYSERR_NODRIVER;
+    }
+    EnsureStarted();
     if (!caps) return JOYERR_PARMS;
-    if (InInit() || id == (UINT_PTR)-1 || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
+    if (id == (UINT_PTR)-1 || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
         auto fn = RealFn<PFN_joyGetDevCapsA>("joyGetDevCapsA");
         return fn ? fn(id, caps, cb) : MMSYSERR_NODRIVER;
     }
@@ -597,9 +547,14 @@ extern "C" MMRESULT WINAPI joyGetDevCapsA(UINT_PTR id, LPJOYCAPSA caps, UINT cb)
 
 extern "C" MMRESULT WINAPI joyGetDevCapsW(UINT_PTR id, LPJOYCAPSW caps, UINT cb)
 {
-    EnsureConfig();
+    void* caller = CALLER_ADDRESS();
+    if (IsInfraCaller(caller)) {
+        auto fn = RealFn<PFN_joyGetDevCapsW>("joyGetDevCapsW");
+        return fn ? fn(id, caps, cb) : MMSYSERR_NODRIVER;
+    }
+    EnsureStarted();
     if (!caps) return JOYERR_PARMS;
-    if (InInit() || id == (UINT_PTR)-1 || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
+    if (id == (UINT_PTR)-1 || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
         auto fn = RealFn<PFN_joyGetDevCapsW>("joyGetDevCapsW");
         return fn ? fn(id, caps, cb) : MMSYSERR_NODRIVER;
     }
@@ -612,6 +567,7 @@ extern "C" MMRESULT WINAPI joyGetDevCapsW(UINT_PTR id, LPJOYCAPSW caps, UINT cb)
 
 static void LogChange(const Snap& s)
 {
+    if (!g_logf) return;
     static unsigned lastMask = 0;
     static DWORD lastPov = 0xFFFFFFFF;
     unsigned m = 0;
@@ -625,9 +581,14 @@ static void LogChange(const Snap& s)
 
 extern "C" MMRESULT WINAPI joyGetPosEx(UINT id, LPJOYINFOEX pji)
 {
-    EnsureConfig();
+    void* caller = CALLER_ADDRESS();
+    if (IsInfraCaller(caller)) {
+        auto fn = RealFn<PFN_joyGetPosEx>("joyGetPosEx");
+        return fn ? fn(id, pji) : MMSYSERR_NODRIVER;
+    }
+    EnsureStarted();
     if (!pji) return JOYERR_PARMS;
-    if (InInit() || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
+    if (!IsVirtualId(id) && !g_cfg.hideRealPads) {
         auto fn = RealFn<PFN_joyGetPosEx>("joyGetPosEx");
         return fn ? fn(id, pji) : MMSYSERR_NODRIVER;
     }
@@ -635,7 +596,7 @@ extern "C" MMRESULT WINAPI joyGetPosEx(UINT id, LPJOYINFOEX pji)
     if (pji->dwSize < sizeof(JOYINFOEX)) return JOYERR_PARMS;
 
     Snap s;
-    bool have = g_pad.sample(s);
+    bool have = Sample(s);
     if (!have && !g_cfg.alwaysPresent) return JOYERR_UNPLUGGED;
     LOG_ONCE("joyGetPosEx first call (id=%u, flags=0x%lX, gamepad=%d)", id, (unsigned long)pji->dwFlags, have);
     LogChange(s);
@@ -680,16 +641,21 @@ extern "C" MMRESULT WINAPI joyGetPosEx(UINT id, LPJOYINFOEX pji)
 
 extern "C" MMRESULT WINAPI joyGetPos(UINT id, LPJOYINFO pji)
 {
-    EnsureConfig();
+    void* caller = CALLER_ADDRESS();
+    if (IsInfraCaller(caller)) {
+        auto fn = RealFn<PFN_joyGetPos>("joyGetPos");
+        return fn ? fn(id, pji) : MMSYSERR_NODRIVER;
+    }
+    EnsureStarted();
     if (!pji) return JOYERR_PARMS;
-    if (InInit() || (!IsVirtualId(id) && !g_cfg.hideRealPads)) {
+    if (!IsVirtualId(id) && !g_cfg.hideRealPads) {
         auto fn = RealFn<PFN_joyGetPos>("joyGetPos");
         return fn ? fn(id, pji) : MMSYSERR_NODRIVER;
     }
     if (!IsVirtualId(id)) return JOYERR_UNPLUGGED;
 
     Snap s;
-    bool have = g_pad.sample(s);
+    bool have = Sample(s);
     if (!have && !g_cfg.alwaysPresent) return JOYERR_UNPLUGGED;
     LOG_ONCE("joyGetPos first call (id=%u, gamepad=%d)", id, have);
 
@@ -708,13 +674,16 @@ extern "C" MMRESULT WINAPI joyGetPos(UINT id, LPJOYINFO pji)
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
 {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_self = inst;
         DisableThreadLibraryCalls(inst);
         char p[MAX_PATH];
         GetModuleFileNameA(inst, p, MAX_PATH);
         std::string s = p;
         size_t k = s.find_last_of("\\/");
         g_dir = k == std::string::npos ? "" : s.substr(0, k + 1);
+        // Nothing else here: config and the SDL worker start lazily (EnsureStarted).
+    } else if (reason == DLL_PROCESS_DETACH) {
+        SdlPad_Shutdown();   // just sets a flag; the worker is pinned and never joined
     }
-    // No SDL_Quit on detach: the loader lock is held and the process is going away anyway.
     return TRUE;
 }

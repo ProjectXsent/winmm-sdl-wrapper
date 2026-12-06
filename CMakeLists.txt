@@ -17,7 +17,7 @@ find_package(SDL3 REQUIRED CONFIG)
 
 option(STATIC_SDL "Link SDL3 statically (no SDL3.dll needed)" OFF)
 
-add_library(winmm SHARED src/winmm_sdl3.cpp src/winmm.def)
+add_library(winmm SHARED src/winmm_sdl3.cpp src/sdlpad.cpp src/winmm.def)
 set_target_properties(winmm PROPERTIES PREFIX "" OUTPUT_NAME "winmm")
 
 if(STATIC_SDL)

@@ -192,7 +192,7 @@ static void LoadConfig()
     c.stickDeadzone = std::min(90, std::max(0, geti("Input", "StickDeadzone", 8)));
     c.triggerThreshold = std::min(100, std::max(0, geti("Input", "TriggerThreshold", 30)));
     c.dpadAsPov = geti("Input", "DPadAsPOV", 1) != 0;
-    gets("Input", "DPadAsStick", "Left", buf, sizeof buf);
+    gets("Input", "DPadAsStick", "None", buf, sizeof buf);
     if (!_stricmp(buf, "Left") || !_stricmp(buf, "LeftStick")) c.dpadStick = 1;
     else if (!_stricmp(buf, "Right") || !_stricmp(buf, "RightStick")) c.dpadStick = 2;
     else c.dpadStick = 0;
@@ -249,6 +249,15 @@ static void EnsureConfig()
 
 // ----------------------------------------------------------------------------
 // SDL3 pad
+//
+// The Pad struct is laid out in the order SDL3 expects things to happen:
+//   1. Hints             SDL_SetHint            (must come BEFORE SDL_Init)
+//   2. Init              SDL_Init(GAMEPAD)      (pulls in the joystick subsystem)
+//   3. Post-init setup   events off, we poll
+//   4. Enumerate / open  SDL_GetJoysticks, SDL_GetGamepads, SDL_OpenGamepad
+//   5. Per-call poll     SDL_UpdateGamepads ONCE, then check connection, then read
+//   6. Read state        SDL_GetGamepadButton / SDL_GetGamepadAxis
+//   7. Close             SDL_CloseGamepad (SDL_Quit is deliberately never called)
 // ----------------------------------------------------------------------------
 
 struct Snap {
@@ -277,101 +286,141 @@ struct Pad {
     }
     void unlock() { LeaveCriticalSection(&cs); }
 
+    // ------------------------------------------------------------------
+    // 1. Hints -- everything here must be set before SDL_Init
+    // ------------------------------------------------------------------
+    void setHints() {
+        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+
+        // Optional extra mappings, e.g. from https://github.com/mdqinc/SDL_GameControllerDB
+        // Passed as a hint so they are loaded while the gamepad subsystem initialises,
+        // i.e. before any device is enumerated.
+        std::string db = g_dir + "gamecontrollerdb.txt";
+        if (GetFileAttributesA(db.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            SDL_SetHint(SDL_HINT_GAMECONTROLLERCONFIG_FILE, db.c_str());
+            Log("gamecontrollerdb.txt found, loading it with SDL init");
+        } else {
+            Log("gamecontrollerdb.txt not found next to the dll (optional)");
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 2 + 3. Init, then post-init setup
+    // ------------------------------------------------------------------
+    bool initSdl() {
+        setHints();                                   // 1. hints first
+        if (!SDL_Init(SDL_INIT_GAMEPAD)) {            // 2. init
+            Log("SDL_Init failed: %s", SDL_GetError());
+            return false;
+        }
+        // 3. We poll state ourselves; don't let events pile up in the queue.
+        SDL_SetGamepadEventsEnabled(false);
+        SDL_SetJoystickEventsEnabled(false);
+        int v = SDL_GetVersion();
+        Log("SDL_Init ok (SDL %d.%d.%d)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
+        return true;
+    }
+
     // call with lock held
     void ensureInit() {
         if (sdlOk) return;
         EnsureConfig();
         g_initTid = GetCurrentThreadId();
-        SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
-        if (!SDL_Init(SDL_INIT_GAMEPAD)) {
-            Log("SDL_Init failed: %s", SDL_GetError());
-            g_initTid = 0;
-            return;
+        sdlOk = initSdl();
+        if (sdlOk) {
+            poll(true);
+            // Device detection can complete asynchronously; give it a moment on first init.
+            for (int i = 0; i < 15 && !gp; i++) { Sleep(20); poll(true); }
         }
-        // We poll state ourselves; don't let events pile up in the queue.
-        SDL_SetGamepadEventsEnabled(false);
-        SDL_SetJoystickEventsEnabled(false);
-        sdlOk = true;
-        {
-            int v = SDL_GetVersion();
-            Log("SDL_Init ok (SDL %d.%d.%d)", SDL_VERSIONNUM_MAJOR(v), SDL_VERSIONNUM_MINOR(v), SDL_VERSIONNUM_MICRO(v));
-        }
-        {
-            // Optional extra mappings, e.g. from https://github.com/mdqinc/SDL_GameControllerDB
-            std::string db = g_dir + "gamecontrollerdb.txt";
-            if (GetFileAttributesA(db.c_str()) != INVALID_FILE_ATTRIBUTES) {
-                int n = SDL_AddGamepadMappingsFromFile(db.c_str());
-                if (n >= 0) Log("gamecontrollerdb.txt: %d mapping(s) loaded", n);
-                else Log("gamecontrollerdb.txt: load failed: %s", SDL_GetError());
-            } else {
-                Log("gamecontrollerdb.txt not found next to the dll (optional)");
-            }
-        }
-        scan(true);
-        // Device detection can complete asynchronously; give it a moment on first init.
-        for (int i = 0; i < 15 && !gp; i++) { Sleep(20); scan(true); }
         g_initTid = 0;
     }
 
-    void scan(bool force) {
-        DWORD now = GetTickCount();
-        if (!force && now - lastScan < 1000) return;
-        lastScan = now;
-        SDL_UpdateGamepads();
-        {
-            // Diagnostics: list every joystick SDL sees, including ones with no gamepad mapping.
-            int jn = 0;
-            SDL_JoystickID* jids = SDL_GetJoysticks(&jn);
-            if (!jids) jn = 0;
-            if (jn != lastJoyCount) {
-                lastJoyCount = jn;
-                Log("SDL sees %d joystick(s)", jn);
-                for (int k = 0; k < jn; k++) {
-                    const char* nm = SDL_GetJoystickNameForID(jids[k]);
-                    char guid[40] = "";
-                    SDL_GUIDToString(SDL_GetJoystickGUIDForID(jids[k]), guid, sizeof guid);
-                    bool isGp = SDL_IsGamepad(jids[k]);
-                    Log("  joy[%d] '%s' VID=%04X PID=%04X GUID=%s isGamepad=%d", k, nm ? nm : "?",
-                        SDL_GetJoystickVendorForID(jids[k]), SDL_GetJoystickProductForID(jids[k]),
-                        guid, isGp ? 1 : 0);
-                    if (!isGp) Log("    no mapping for this GUID -- add a line for it to gamecontrollerdb.txt");
-                }
+    // ------------------------------------------------------------------
+    // 4. Enumerate and open
+    // ------------------------------------------------------------------
+
+    // Diagnostics: list every joystick SDL sees, including ones with no gamepad mapping.
+    void logJoysticks() {
+        int jn = 0;
+        SDL_JoystickID* jids = SDL_GetJoysticks(&jn);
+        if (!jids) jn = 0;
+        if (jn != lastJoyCount) {
+            lastJoyCount = jn;
+            Log("SDL sees %d joystick(s)", jn);
+            for (int k = 0; k < jn; k++) {
+                const char* nm = SDL_GetJoystickNameForID(jids[k]);
+                char guid[40] = "";
+                SDL_GUIDToString(SDL_GetJoystickGUIDForID(jids[k]), guid, sizeof guid);
+                bool isGp = SDL_IsGamepad(jids[k]);
+                Log("  joy[%d] '%s' VID=%04X PID=%04X GUID=%s isGamepad=%d", k, nm ? nm : "?",
+                    SDL_GetJoystickVendorForID(jids[k]), SDL_GetJoystickProductForID(jids[k]),
+                    guid, isGp ? 1 : 0);
+                if (!isGp) Log("    no mapping for this GUID -- add a line for it to gamecontrollerdb.txt");
             }
-            SDL_free(jids);
         }
-        if (gp && !SDL_GamepadConnected(gp)) {
-            Log("Gamepad lost");
-            SDL_CloseGamepad(gp);
-            gp = nullptr;
+        SDL_free(jids);
+    }
+
+    // Enumerate gamepads and open the configured one.
+    void openPad() {
+        int n = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&n);
+        if (!ids) n = 0;
+        if (n != lastCount) {
+            lastCount = n;
+            Log("SDL sees %d gamepad(s)", n);
+            for (int k = 0; k < n; k++) Log("  [%d] %s", k, SDL_GetGamepadNameForID(ids[k]));
         }
-        if (!gp) {
-            int n = 0;
-            SDL_JoystickID* ids = SDL_GetGamepads(&n);
-            if (!ids) n = 0;
-            if (n != lastCount) {
-                lastCount = n;
-                Log("SDL sees %d gamepad(s)", n);
-                for (int k = 0; k < n; k++) Log("  [%d] %s", k, SDL_GetGamepadNameForID(ids[k]));
-            }
-            if (ids && n > 0) {
-                int idx = g_cfg.padIndex < n ? g_cfg.padIndex : 0;
-                gp = SDL_OpenGamepad(ids[idx]);
-                if (gp) Log("Opened gamepad: %s", SDL_GetGamepadName(gp));
-                else Log("SDL_OpenGamepad failed: %s", SDL_GetError());
-            }
-            SDL_free(ids);
+        if (ids && n > 0) {
+            int idx = g_cfg.padIndex < n ? g_cfg.padIndex : 0;
+            gp = SDL_OpenGamepad(ids[idx]);
+            if (gp) Log("Opened gamepad: %s", SDL_GetGamepadName(gp));
+            else Log("SDL_OpenGamepad failed: %s", SDL_GetError());
+        }
+        SDL_free(ids);
+    }
+
+    // ------------------------------------------------------------------
+    // 7. Close (declared here because poll() uses it)
+    // SDL_Quit is never called: DllMain detach runs under the loader lock
+    // and the process is going away anyway.
+    // ------------------------------------------------------------------
+    void closePad() {
+        if (!gp) return;
+        Log("Gamepad lost");
+        SDL_CloseGamepad(gp);
+        gp = nullptr;
+    }
+
+    // ------------------------------------------------------------------
+    // 5. Per-call poll: update -> check connection -> (re)open
+    // ------------------------------------------------------------------
+    // call with lock held and sdlOk
+    void poll(bool force) {
+        SDL_UpdateGamepads();                         // exactly once per poll
+        if (gp && !SDL_GamepadConnected(gp))          // unplugged?
+            closePad();
+
+        DWORD now = GetTickCount();                   // enumerate / reopen at most once a second
+        if (force || now - lastScan >= 1000) {
+            lastScan = now;
+            logJoysticks();
+            if (!gp) openPad();
         }
     }
 
     bool present() {
         lock();
         ensureInit();
-        if (sdlOk) scan(false);
+        if (sdlOk) poll(false);
         bool r = gp != nullptr;
         unlock();
         return r;
     }
 
+    // ------------------------------------------------------------------
+    // 6. Read state (only after poll())
+    // ------------------------------------------------------------------
     static float stick(Sint16 v, float dz) {
         float f = v < 0 ? v / 32768.0f : v / 32767.0f;
         float a = fabsf(f);
@@ -444,18 +493,16 @@ struct Pad {
 
     float axis(Src s) { return dpadOverride(s, axisRaw(s)); }
 
-    // Returns true if a gamepad is currently connected. 's' is always filled (neutral if not).
+    // init -> poll -> read. Returns true if a gamepad is currently connected.
+    // 's' is always filled (neutral if not).
     bool sample(Snap& s) {
         memset(&s, 0, sizeof s);
         s.pov = JOY_POVCENTERED;
         lock();
-        ensureInit();
-        if (sdlOk) {
-            scan(false);
-            SDL_UpdateGamepads();
-        }
+        ensureInit();                                 // 1-4: hints, init, enumerate, open (first call only)
+        if (sdlOk) poll(false);                       // 5: update, connection check
         bool have = gp != nullptr;
-        if (have) {
+        if (have) {                                   // 6: read
             for (int i = 0; i < 6; i++) {
                 float f = axis(g_cfg.axis[i]);
                 if (g_cfg.invert[i]) f = -f;
@@ -717,4 +764,4 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID)
     }
     // No SDL_Quit on detach: the loader lock is held and the process is going away anyway.
     return TRUE;
-}
+}
